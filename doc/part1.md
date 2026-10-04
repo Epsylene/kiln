@@ -3,6 +3,10 @@
 - [1. Reading a program](#1-reading-a-program)
   - [Lexing](#lexing)
   - [Parsing](#parsing)
+- [2. Down to the metal](#2-down-to-the-metal)
+  - [Writing & formatting](#writing--formatting)
+  - [Emitting the assembly](#emitting-the-assembly)
+  - [Building the executable](#building-the-executable)
 
 ## 1. Reading a program
 
@@ -460,3 +464,221 @@ $ cargo run -q -- fmt /tmp/bad.ll
 
 /tmp/bad.ll:3:7: unknown type `i32` (kiln knows i64)
 ```
+
+## 2. Down to the metal
+
+Now that we know how to read a program, we can go straight to the other end and turn that program into an executable. The process looks like this: after parsing, the IR code is turned into assembly. The **assembler** (`as`) encodes each instruction into bytes and records where the symbols (like `main`) are. The **linker** (`ld`) then combines the object file with the C startup code and libc into an executable. When a program runs, the startup code runs first: it sets up the process and then calls `main` like any C function, and passes whatever `main` returns to the exit.
+
+```
+                  ┌────────────────── cc ─────────────────┐
+ret.ll ──kiln──> ret.s ──as──> ret.o ──ld + C runtime──> ret
+                (text)     (machine code)            (executable)
+```
+
+These steps are performed by the system's C compiler driver, `cc`. Our own compiler will focus on the first step: turning IR into assembly.
+
+### Writing & formatting
+
+Emitting assembly is really two separate tasks: translating IR structures into assembly instructions, and writing those instructions as formatted text in a file which the assembler can read. We will start with the writing part. We create a new module `src/asm.rs` and define an `Asm` type which will serve as the writer.
+
+```rust
+#[derive(Default)]
+pub struct Asm {
+    out: String,
+}
+
+impl Asm {
+    pub fn new() -> Asm {
+        Asm::default()
+    }
+}
+```
+
+The writer holds a string, which will be the output assembly file. For now, we will have the `Asm` object receive the assembly as strings, one line at a time, which it writes with the proper indentation and formatting.
+
+```rust
+const INDENT: &str = "    ";
+const MNEMONIC_WIDTH: usize = 7;
+
+impl Asm {
+    pub fn line(&mut self, args: fmt::Arguments) {
+        let text = args.to_string();
+        let text = text.trim();
+        
+        if text.ends_with(':') {
+            self.out.push_str(text);
+        } else if !text.is_empty() {
+            self.out.push_str(INDENT);
+            match text.split_once(char::is_whitespace) {
+                Some((op, operands)) => {
+                    let operands = operands.trim_start();
+                    self.out.push_str(&format!("{op:<MNEMONIC_WIDTH$} {operands}"));
+                }
+                None => self.out.push_str(text),
+            }
+        }
+        self.out.push('\n');
+    }
+
+    pub fn finish(self) -> String {
+        self.out
+    }
+}
+```
+
+The assembly is received as `fmt::Arguments`, so we can pass a line like `format_args!("mov rax, {n}")`. Then, we format it according to the following rules:[^1]
+
+- Labels, ending with `:`, are written starting at column 0.
+- Instructions and directives are indented 4 spaces, and the mnemonic is padded to 7 characters, so that the operands all start at column 12. Mnemonics of 8 characters or more get a single space after them.
+- Empty lines are written as-is, to separate blocks of code.
+
+At the end, when every line has been written, the `finish` method returns the complete assembly text. Finally, instead of having `a.line(format_args!("..."))` each time, we will add an `emit!` macro for convenience:
+
+```rust
+macro_rules! emit {
+    ($asm:expr, $($fmt:tt)*) => {
+        $asm.line(format_args!($($fmt)*))
+    };
+}
+
+pub(crate) use emit;
+```
+
+### Emitting the assembly
+
+Like the parsing phase, we will emit assembly by recursively descending the data structure, starting at the module level. In a new module `src/x86.rs`:
+
+```rust
+pub fn emit_module(module: &Module) -> String {
+    let mut a = Asm::new();
+    
+    emit!(a, ".intel_syntax noprefix");
+    emit!(a, ".text");
+    for func in &module.funcs {
+        emit_function(func, &mut a);
+    }
+    emit!(a, "");
+    emit!(a, ".section .note.GNU-stack,\"\",@progbits");
+
+    a.finish()
+}
+```
+
+We invoke our writer and start emitting lines. We don't have any instructions to generate at this level; what we do write are **directives**, which are pseudo-instructions that tell the assembler how to process the code. The three directives we call are:
+
+- `.intel_syntax noprefix`: use Intel syntax and write registers without the `%` prefix.[^2]
+- `.text`: what follows is code, which goes in the executable's text section.[^3]
+- `.section .note.GNU-stack,"",@progbits`: add a section, `.note.GNU-stack`, with no attributes (`""`) and contents stored in the file (`@progbits`). This section only serves as a marker: it is checked by the linker to see if the program needs an executable stack. In this case, we haven't specified the `x` flag, so we don't ask for an executable stack.[^4]
+
+Second level are the functions. Likewise, around the instruction code are some directives, plus a label for the function itself:
+
+- `.globl {name}`: declare the symbol `{name}` as global, so it can be called from other object files. In this case, `main` needs to be global so it is visible to the C startup code.
+- `.type {name}, @function`: declare the symbol `{name}` as a function, so the assembler knows it is code and not data. This matters mostly for dynamic linking and tools like debuggers.
+- `{name}:`: declare a label `{name}` at the current location. It defines the symbol `{name}` as the address of the first instruction after it, so calling that label means jumping to that address.
+- `.size {name}, .-{name}`: declare the size of `{name}`. `.` is the "location counter", the current offset in the section; at that point, it's the address just past the end of the function. Thus, `. - {name}` is the end minus the start, which is the size of the function in bytes.
+
+```rust
+fn emit_function(func: &Function, a: &mut Asm) {
+    let name = &func.name;
+    emit!(a, "");
+    emit!(a, ".globl {name}");
+    emit!(a, ".type {name}, @function");
+    emit!(a, "{name}:");
+    for block in &func.blocks {
+        for inst in &block.insts {
+            emit_inst(inst, a);
+        }
+    }
+    emit!(a, ".size {name}, .-{name}");
+}
+```
+
+Finally, we emit the instructions. There is only one instruction in our example program, `ret`, which returns a 64-bit integer. This maps to two assembly instructions:
+
+- `mov rax, {n}`: move the integer into the `rax` register.
+- `ret`: return from the function, jumping to the address stored on the stack.
+
+The reason we move the return value into `rax` is that `ret` carries no value, it just jumps to the return address leaving the registers as they were. The place to look for a return value is determined by the **calling convention**. On x86-64 Linux it's the System V AMD64 ABI, which says that an integer return value is passed in `rax`.[^5]
+
+```rust
+fn emit_inst(inst: &InstKind, a: &mut Asm) {
+    match inst {
+        InstKind::Ret(n) => {
+            emit!(a, "mov rax, {n}"); // return value
+            emit!(a, "ret");
+        }
+    }
+}
+```
+
+### Building the executable
+
+We can now take to `src/main.rs` and add a function to do the full compilation process: parse the IR, emit assembly, write it to a file, and call `cc` to assemble and link it into an executable.
+
+```rust
+fn usage() -> ! {
+    eprintln!("usage: kiln fmt <file.ll>              parse and print back");
+    eprintln!("       kiln asm <file.ll>              print x86-64 assembly");
+    eprintln!("       kiln build <file.ll> [-o exe]   compile and link a native executable");
+    exit(2);
+}
+
+fn build(path: &str, exe: Option<&str>) {
+    let module = read_module(path);
+    let asm = x86::emit_module(&module);
+    let default_exe = Path::new(path).with_extension("");
+    let exe = exe.map(Path::new).unwrap_or(&default_exe);
+    let asm_path = exe.with_extension("s");
+    std::fs::write(&asm_path, asm).expect("cannot write assembly file");
+    
+    let status = Command::new("cc")
+        .arg("-o")
+        .arg(exe)
+        .arg(&asm_path)
+        .status()
+        .expect("cannot run `cc`");
+    
+    if !status.success() {
+        eprintln!("kiln: assembling/linking failed");
+        exit(1);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["fmt", path] => print!("{}", read_module(path)),
+        ["asm", path] => print!("{}", x86::emit_module(&read_module(path))),
+        ["build", path] => build(path, None),
+        ["build", path, "-o", exe] => build(path, Some(exe)),
+        _ => usage(),
+    }
+}
+```
+
+And finally, we can see our compiler working:
+
+```bash
+$ cargo run -q -- asm examples/ret.ll
+    .intel_syntax noprefix
+    .text
+
+    .globl  main
+    .type   main, @function
+main:
+    mov     rax, 42
+    ret
+    .size   main, .-main
+
+    .section .note.GNU-stack,"",@progbits
+
+$ cargo run -q -- build examples/ret.ll -o /tmp/ret
+$ /tmp/ret; echo "exit $?"
+exit 42
+```
+
+[^1]: These rules mostly follow the convention GCC and Clang use, itself carried over from the days of the IBM System/360, which used punched cards with fixed fields.
+[^2]: x86 assembly language has two main syntaxes: Intel and AT&T. AT&T has specific markers for different values, a different order for operands, and size suffixes for the mnemonics: `movl $5, %eax` (AT&T) vs `mov eax, 5` (Intel). The GNU assembler supports both syntaxes, but defaults to AT&T. We use Intel syntax because it is more readable and the one used in Intel and AMD manuals.
+[^3]: Also known as "code segment", the readonly portion of the executable that contains the instructions. Traditionally, a program contains three segments: **text**, for instructions, **data**, for initialized global variables, and **bss**, for uninitialized global variables.
+[^4]: An "executable stack" means code that can be executed from the stack. This is a security risk: the classic stack overflow attack consists in overflowing a buffer on the stack with input that is really code from the attacker, and then jumping to that code when the function returns. Normal programs don't need an executable stack; they are only used sometimes by code that builds instructions at run time, like GCC's [nested functions](https://gcc.gnu.org/onlinedocs/gcc/Nested-Functions.html).
+[^5]: Specified in section 3.2.3 of the [psABI document](https://gitlab.com/x86-psABIs/x86-64-ABI), along with where arguments go, registers to preserve, etc.
