@@ -22,6 +22,7 @@ pub type PResult<T> = Result<T, ParseError>;
 #[derive(Clone, PartialEq, Eq)]
 pub enum Tok {
     Word(String),
+    Local(String),
     Global(String),
     Int(i64),
     Punct(char),
@@ -32,6 +33,7 @@ impl fmt::Display for Tok {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Tok::Word(w) => write!(f, "`{w}`"),
+            Tok::Local(n) => write!(f, "`%{n}`"),
             Tok::Global(n) => write!(f, "`@{n}`"),
             Tok::Int(n) => write!(f, "`{n}`"),
             Tok::Punct(c) => write!(f, "`{c}`"),
@@ -77,9 +79,13 @@ fn lex_word(word: &[char]) -> Result<(Tok, usize), String> {
     let text = |len: usize| -> String { word[..len].iter().collect() };
     
     match c {
-        '@' => match span(&word[1..], is_ident_char) {
-            0 => Err(format!("expected a name after `@`")),
-            n => Ok((Tok::Global(word[1..=n].iter().collect()), n + 1)),
+        '%' | '@' => match span(&word[1..], is_ident_char) {
+            0 => Err(format!("expected a name after `{c}`")),
+            n => {
+                let name: String = word[1..=n].iter().collect();
+                let tok = if c == '%' { Tok::Local(name) } else { Tok::Global(name) };
+                Ok((tok, n + 1))
+            },
         },
         '0'..='9' | '-' if c != '-' || word.get(1).is_some_and(char::is_ascii_digit) => {
             let len = 1 + span(&word[1..], |c| c.is_ascii_digit());
@@ -89,7 +95,7 @@ fn lex_word(word: &[char]) -> Result<(Tok, usize), String> {
             let len = span(word, is_ident_char);
             Ok((Tok::Word(text(len)), len))
         }
-        '(' | ')' | '{' | '}' | ':' => Ok((Tok::Punct(c), 1)),
+        '(' | ')' | '{' | '}' | ',' | '=' | ':' => Ok((Tok::Punct(c), 1)),
         _ => Err(format!("unexpected character `{c}`")),
     }
 }
