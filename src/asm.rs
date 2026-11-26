@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::x86::{Address, BinOp, Function, Inst, Reg};
+use crate::x86::{BinOp, Function, Inst};
 
 macro_rules! emit {
     ($asm:expr, $($fmt:tt)*) => {
@@ -79,22 +79,5 @@ impl Asm {
         emit!(self, "");
         emit!(self, ".section .note.GNU-stack,\"\",@progbits");
         self.out
-    }
-}
-
-impl fmt::Display for Reg {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Reg::Rax => "rax",
-            Reg::Rcx => "rcx",
-            Reg::Rbp => "rbp",
-            Reg::Rsp => "rsp",
-        })
-    }
-}
-
-impl fmt::Display for Address {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "[{}{:+}]", self.base, self.offset)
     }
 }

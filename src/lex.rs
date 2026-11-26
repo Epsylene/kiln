@@ -1,5 +1,3 @@
-use std::fmt;
-
 #[derive(Clone, Copy)]
 pub struct Pos {
     pub line: u32,
@@ -9,12 +7,6 @@ pub struct Pos {
 pub struct ParseError {
     pub pos: Pos,
     pub msg: String,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}:{}: {}", self.pos.line, self.pos.col, self.msg)
-    }
 }
 
 pub type PResult<T> = Result<T, ParseError>;
@@ -27,19 +19,6 @@ pub enum Tok {
     Int(i64),
     Punct(char),
     Eof,
-}
-
-impl fmt::Display for Tok {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Tok::Word(w) => write!(f, "`{w}`"),
-            Tok::Local(n) => write!(f, "`%{n}`"),
-            Tok::Global(n) => write!(f, "`@{n}`"),
-            Tok::Int(n) => write!(f, "`{n}`"),
-            Tok::Punct(c) => write!(f, "`{c}`"),
-            Tok::Eof => write!(f, "end of file"),
-        }
-    }
 }
 
 pub fn lex(src: &str) -> PResult<Vec<(Tok, Pos)>> {

@@ -1,4 +1,5 @@
 mod asm;
+mod display;
 mod ir;
 mod lex;
 mod parse;
